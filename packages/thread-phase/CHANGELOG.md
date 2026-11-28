@@ -4,6 +4,8 @@ All notable changes to thread-phase will be documented here. The format is based
 
 ## [Unreleased]
 
+## [6.2.1] — 2026-11-28
+
 ### Fixed
 
 - Raw inference retries now repeat only a provider request before any stream chunk is consumed, preserving completed tool rounds. Backoff observes cancellation; retry counts must be non-negative safe integers. Tool failures are not retried and all started siblings settle before return.

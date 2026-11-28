@@ -4,6 +4,8 @@ All notable changes to this package are documented here.
 
 ## [Unreleased]
 
+## [6.2.1] — 2026-11-28
+
 ### Documentation
 
 - Documented that run/serve do not automatically enable durable job storage, that shutdown drains active work, and that the health server binds loopback. Updated the locked-version guidance and command list.

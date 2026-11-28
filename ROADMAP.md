@@ -14,9 +14,9 @@ Developer experience is part of lifecycle correctness. A safe runtime that canno
 
 ## Current release lines
 
-**v6.2.0 adds optional TypeSafe System One evaluation phases.** The source tag and package artifacts include `/typesafe`, typed results, cancellation, tests, and a runnable example. All three package manifests are locked to `6.2.0`. npm publication is pending authentication; see the [v6.2.0 release checklist](./docs/releases/v6.2.0-release-checklist.md).
+**v6.2.1 is the latest source release.** It carries forward v6.2.0's optional TypeSafe System One evaluation phases (`/typesafe`) plus runtime hardening fixes across the raw agent runner, ACP/Pi adapters, composition patterns, trigger isolation, root CI, and consumer guidance. All three package manifests are locked to `6.2.1`. npm publication is pending authentication.
 
-**v6.1.0 remains the published npm line** until that publication completes. Its git tag is unchanged.
+**v6.1.0 remains the published npm line** until that publication completes. Existing `v6.1.0` and `v6.2.0` git tags are unchanged.
 
 Published v6.1.0 includes:
 
@@ -41,11 +41,11 @@ Completed:
 
 Remaining P0 merge/tag/publication work from the v6.1 candidate era is finished. Historical GitHub Release backfilling is tracked separately in #8 and does not make 6.1.0 unpublished.
 
-## Unreleased hardening after v6.2.0
+## v6.2.1 hardening
 
-Implemented with offline regression coverage: request-scoped raw inference retries, fail-closed tool batches, ACP cancellation escalation, retry/checkpoint composition, parallel iterator cleanup, falsy exception handling, loop/branch cancellation, trigger setup isolation, and Pi session-file continuation. Added Pi/Codex CLI conformance tests, root CI, minimum-runtime package smoke, and checked consumer guidance. These changes are not in the immutable v6.2.0 tag or npm release.
+Shipped in `v6.2.1` with offline regression coverage: request-scoped raw inference retries, fail-closed tool batches, ACP cancellation escalation, retry/checkpoint composition, parallel iterator cleanup, falsy exception handling, loop/branch cancellation, trigger setup isolation, and Pi session-file continuation. Added Pi/Codex CLI conformance tests, root CI, minimum-runtime package smoke, and checked consumer guidance.
 
-Preserved boundaries: context/artifact restoration remains caller-owned; nested resume keys are not automatically forwarded; event queues are not globally bounded; HTTP hooks require separately secured external exposure. npm publication still requires authorized registry access. See package changelogs for current changes rather than historical candidate checklists.
+Preserved boundaries: context/artifact restoration remains caller-owned; nested resume keys are not automatically forwarded; event queues are not globally bounded; HTTP hooks require separately secured external exposure. npm publication still requires authorized registry access. See package changelogs for details.
 
 ## P1 — adoption-critical developer experience
 

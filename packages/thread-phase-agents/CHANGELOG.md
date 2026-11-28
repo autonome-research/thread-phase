@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+## [6.2.1] — 2026-11-28
+
 ### Fixed
 
 - ACP cancellation now escalates independently through cancel/SIGTERM/SIGKILL even if initialization or prompting never resolves; pre-aborted runs do not spawn. Cleanup waits for child exit and removes cancellation resources. All tool calls are retained in result accounting, wrapping non-object inputs as `{ value }`; token usage remains unavailable in ACP v1. Invalid cancellation grace settings fail before spawning.
