@@ -15,7 +15,23 @@
 // Reads NDJSON from stdin, writes NDJSON to stdout. Silent on stderr
 // unless explicitly logging.
 
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+
+const mode = process.argv[2] ?? 'normal';
+const logFile = process.env.ACP_STUB_LOG_FILE;
+const log = (event) => {
+  if (logFile) appendFileSync(logFile, `${event} ${Date.now()}\n`);
+};
+
+if (process.env.ACP_STUB_STARTED_FILE) {
+  writeFileSync(process.env.ACP_STUB_STARTED_FILE, String(process.pid));
+}
+log('start');
+
+if (mode.startsWith('stubborn-')) {
+  process.on('SIGTERM', () => log('sigterm'));
+}
 
 const send = (msg) => {
   process.stdout.write(JSON.stringify(msg) + '\n');
@@ -38,6 +54,10 @@ rl.on('line', (line) => {
 
   switch (msg.method) {
     case 'initialize':
+      if (mode === 'stubborn-initialize') {
+        log('stall:initialize');
+        break;
+      }
       send({
         jsonrpc: '2.0',
         id: msg.id,
@@ -51,6 +71,10 @@ rl.on('line', (line) => {
       break;
 
     case 'session/new': {
+      if (mode === 'stubborn-new') {
+        log('stall:new');
+        break;
+      }
       const sid = `stub-${nextSessionId++}`;
       sessions.add(sid);
       send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
@@ -71,6 +95,11 @@ rl.on('line', (line) => {
         ? prompt.map((b) => (b?.type === 'text' ? b.text : '')).join('')
         : '';
 
+      if (mode === 'stubborn-prompt') {
+        log('stall:prompt');
+        break;
+      }
+
       if (promptText.includes('force-error')) {
         inFlight.delete(sessionId);
         send({
@@ -86,6 +115,39 @@ rl.on('line', (line) => {
       setTimeout(() => {
         if (!inFlight.has(sessionId)) return; // cancelled before completion
         // Emit a few session/update notifications.
+        if (promptText.includes('emit-tool')) {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tool-1',
+                title: 'read_file',
+                ...(mode === 'tool-content'
+                  ? { content: [{ type: 'text', text: 'README.md' }] }
+                  : { rawInput: mode === 'tool-string' ? 'README.md'
+                    : mode === 'tool-array' ? ['README.md']
+                    : mode === 'tool-null' ? null : { path: 'README.md' } }),
+              },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tool-1',
+                title: 'read_file',
+                status: 'completed',
+                rawOutput: { content: 'stub' },
+              },
+            },
+          });
+        }
         send({
           jsonrpc: '2.0',
           method: 'session/update',
@@ -120,6 +182,10 @@ rl.on('line', (line) => {
     }
 
     case 'session/cancel': {
+      if (mode.startsWith('stubborn-')) {
+        log('cancel');
+        break;
+      }
       const sid = msg.params?.sessionId;
       const reqId = inFlight.get(sid);
       if (reqId !== undefined) {

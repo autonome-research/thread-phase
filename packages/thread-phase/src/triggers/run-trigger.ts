@@ -13,7 +13,7 @@
  * Concurrency cap is a blocking semaphore. When `maxConcurrency` pipelines
  * are in flight, the loop awaits a slot before pulling the next event
  * from the trigger. The trigger's generator naturally pauses production
- * — no events are dropped, no unbounded queue grows.
+ * — the consumer adds no queue. Push-based triggers must bound their own queues.
  *
  * Pipeline failures are isolated — one failing pipeline does not stop
  * the trigger loop. Errors go through `onError` (or default stderr log)
@@ -59,7 +59,7 @@ export interface RunTriggerOptions<TInput, TCtx extends BasePipelineContext> {
   maxConcurrency?: number;
   /** Abort the run loop and call `trigger.stop()`. Outstanding pipelines complete. */
   signal?: AbortSignal;
-  /** Called when a pipeline is about to start, after dispatch picks it up. */
+  /** Called before execution. Callback promises are awaited; other return values are ignored. */
   onStart?: (event: TriggerEvent<TInput>, jobId?: string) => void;
   /** Called when a pipeline completes successfully. */
   onComplete?: (event: TriggerEvent<TInput>, jobId?: string) => void;
@@ -102,10 +102,11 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
   },
   options: RunTriggerOptions<TInput, TCtx> = {},
 ): RunTriggerHandle {
-  // Clamp to >=1: 0 or negative would deadlock the backpressure loop on an
-  // empty inflight map (Promise.race([]) never settles). Mirrors the clamp
-  // at bounded-fanout.ts:121.
+  // Preserve the existing <=0 clamp while rejecting values that bypass the cap.
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 1);
+  if (!Number.isSafeInteger(maxConcurrency)) {
+    throw new RangeError('runTrigger maxConcurrency must be a positive safe integer');
+  }
   const pipelineName = options.pipelineName ?? trigger.name;
 
   const onError =
@@ -120,20 +121,26 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
   const inflight = new Map<number, Dispatch>();
   let aborted = false;
 
+  const reportError = async (event: TriggerEvent<TInput>, error: unknown, jobId?: string): Promise<void> => {
+    try {
+      await onError(event, toError(error), jobId);
+    } catch (observerError) {
+      console.error(`[trigger:${trigger.name}] onError failed:`, toError(observerError).message);
+    }
+  };
+
   const dispatch = (event: TriggerEvent<TInput>): Promise<void> => {
-    options.onDispatchStart?.(event);
-
     const controller = new AbortController();
-    const { phases, ctx } = pipelineFactory(event.input, event);
-    // Wire the per-dispatch signal into ctx so phases can observe it for
-    // mid-phase cancellation (in addition to runPipeline's between-phase
-    // check via the same signal forwarded below).
-    ctx.signal = controller.signal;
-
     let jobId: string | undefined;
 
-    const work = (async (): Promise<void> => {
+    // Defer setup until the dispatch is registered, including synchronous failures.
+    const work = Promise.resolve().then(async (): Promise<void> => {
       try {
+        await options.onDispatchStart?.(event);
+        const { phases, ctx } = pipelineFactory(event.input, event);
+        ctx.signal = ctx.signal
+          ? AbortSignal.any([ctx.signal, controller.signal])
+          : controller.signal;
         if (options.jobRunner) {
           jobId = await options.jobRunner.create(pipelineName, {
             triggerName: trigger.name,
@@ -143,35 +150,25 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
             metadata: event.metadata,
           });
         }
-        options.onStart?.(event, jobId);
+        await options.onStart?.(event, jobId);
 
         if (options.jobRunner && jobId) {
-          // JobRunner has its own controller per job (signalFor / cancel).
-          // The dispatch's AbortController is wired so handle.cancel(eventId)
-          // delegates to jobRunner.cancel(jobId).
-          const jobIdAtRun = jobId;
-          controller.signal.addEventListener('abort', () => {
-            options.jobRunner!.cancel(
-              jobIdAtRun,
-              (controller.signal.reason as string | undefined) ?? 'cancelled',
-            );
-          }, { once: true });
+          // JobRunner composes ctx.signal and persists caller cancellation itself.
           await options.jobRunner.run(jobId, phases, ctx);
         } else {
           // Inline path: forward the signal to runPipelineToSummary so
           // phase code that observes it (or the orchestrator's pre-phase
           // check) can unwind cleanly.
-          await runPipelineToSummary(phases, ctx, { signal: controller.signal });
+          await runPipelineToSummary(phases, ctx);
         }
-        options.onComplete?.(event, jobId);
+        await options.onComplete?.(event, jobId);
       } catch (err) {
-        const error = toError(err);
-        onError(event, error, jobId);
+        await reportError(event, err, jobId);
       }
-    })();
+    });
 
     inflight.set(event.id, { controller, promise: work, jobId });
-    work.finally(() => inflight.delete(event.id));
+    void work.then(() => inflight.delete(event.id));
     return work;
   };
 
@@ -181,11 +178,12 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
     await trigger.stop();
   };
 
+  const onAbort = (): void => { void stop(); };
   if (options.signal) {
     if (options.signal.aborted) {
-      void stop();
+      onAbort();
     } else {
-      options.signal.addEventListener('abort', () => void stop(), { once: true });
+      options.signal.addEventListener('abort', onAbort, { once: true });
     }
   }
 
@@ -199,7 +197,11 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
         // back to the trigger by way of the generator pausing. If we have
         // to wait, fire onCapacityFull so the user knows.
         if (inflight.size >= maxConcurrency) {
-          options.onCapacityFull?.(event);
+          try {
+            await options.onCapacityFull?.(event);
+          } catch (error) {
+            await reportError(event, error);
+          }
         }
         while (inflight.size >= maxConcurrency && !aborted) {
           await Promise.race(
@@ -211,6 +213,7 @@ export function runTrigger<TInput, TCtx extends BasePipelineContext>(
         void dispatch(event);
       }
     } finally {
+      options.signal?.removeEventListener('abort', onAbort);
       // Wait for any in-flight pipelines to settle before resolving.
       await Promise.allSettled(
         Array.from(inflight.values()).map((d) => d.promise),

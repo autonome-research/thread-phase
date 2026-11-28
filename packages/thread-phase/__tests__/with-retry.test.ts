@@ -5,6 +5,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { withRetry } from '../src/patterns/with-retry.js';
 import { PipelineCache } from '../src/cache.js';
+import { runPipeline } from '../src/orchestrator.js';
 import type {
   BasePipelineContext,
   Phase,
@@ -182,6 +183,21 @@ describe('withRetry', () => {
     expect(ctx.log).toEqual(['attempt-2']);
   });
 
+  it('fails on predicate-only exhaustion without writing a success checkpoint', async () => {
+    let attempts = 0;
+    const events: unknown[] = [];
+    const wrapped = withRetry<Ctx>({
+      name: 'unverified', checkpointKey: 'verified',
+      async *run() { attempts++; },
+    }, { maxAttempts: 2, baseDelayMs: 0, isFailure: () => true });
+    await expect(async () => {
+      for await (const event of runPipeline([wrapped], makeCtx())) events.push(event);
+    }).rejects.toThrow('max attempts (2) reached');
+    expect(attempts).toBe(2);
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'phase_complete' }));
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'done' }));
+  });
+
   it('isFailure can mark ctx.stop as success', async () => {
     const inner: Phase<Ctx> = {
       name: 'cancel-aware',
@@ -237,6 +253,121 @@ describe('withRetry', () => {
     // After 2 retries: ~20ms + ~40ms = ~60ms minimum.
     expect(elapsed).toBeGreaterThanOrEqual(50);
     expect(n).toBe(3);
+  });
+
+  it('preserves checkpoint metadata so resumed pipelines skip the wrapper', async () => {
+    let runs = 0;
+    const inner: Phase<Ctx> = {
+      name: 'durable',
+      checkpointKey: 'durable-done',
+      async *run() {
+        runs++;
+      },
+    };
+    const wrapped = withRetry(inner, { baseDelayMs: 0 });
+
+    for await (const _ of runPipeline([wrapped], makeCtx())) {
+      // drain
+    }
+    for await (const _ of runPipeline([wrapped], makeCtx(), {
+      resume: { completedKeys: new Set(['durable-done']) },
+    })) {
+      // drain
+    }
+
+    expect(wrapped.checkpointKey).toBe('durable-done');
+    expect(runs).toBe(1);
+  });
+
+  it('tracks and rethrows undefined', async () => {
+    let attempts = 0;
+    const inner: Phase<Ctx> = {
+      name: 'undefined-thrower',
+      async *run() {
+        attempts++;
+        throw undefined;
+      },
+    };
+    const wrapped = withRetry(inner, { maxAttempts: 2, baseDelayMs: 0 });
+
+    let caught = false;
+    let value: unknown = Symbol('not thrown');
+    try {
+      for await (const _ of wrapped.run(makeCtx())) {
+        // drain
+      }
+    } catch (error) {
+      caught = true;
+      value = error;
+    }
+
+    expect(caught).toBe(true);
+    expect(value).toBeUndefined();
+    expect(attempts).toBe(2);
+  });
+
+  it.each([
+    [{ maxAttempts: 0 }, 'maxAttempts'],
+    [{ maxAttempts: 1.5 }, 'maxAttempts'],
+    [{ maxAttempts: Number.MAX_SAFE_INTEGER + 1 }, 'maxAttempts'],
+    [{ baseDelayMs: -1 }, 'baseDelayMs'],
+    [{ baseDelayMs: Number.NaN }, 'baseDelayMs'],
+    [{ baseDelayMs: Number.POSITIVE_INFINITY }, 'baseDelayMs'],
+  ] as const)('rejects invalid retry options %o', (options, field) => {
+    const inner: Phase<Ctx> = {
+      name: 'inner',
+      async *run() {},
+    };
+    expect(() => withRetry(inner, options)).toThrow(field);
+  });
+
+  it('checks cancellation before attempts and after retry callbacks', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already cancelled'));
+    let runs = 0;
+    const inner: Phase<Ctx> = {
+      name: 'flaky',
+      async *run() {
+        runs++;
+        throw new Error('retry me');
+      },
+    };
+
+    const preCtx = makeCtx();
+    preCtx.signal = preAborted.signal;
+    await expect(async () => {
+      for await (const _ of withRetry(inner).run(preCtx)) {
+        // drain
+      }
+    }).rejects.toThrow('already cancelled');
+    expect(runs).toBe(0);
+
+    const beforeAttempt = new AbortController();
+    const attemptCtx = makeCtx();
+    attemptCtx.signal = beforeAttempt.signal;
+    const iterator = withRetry(inner).run(attemptCtx);
+    expect((await iterator.next()).done).toBe(false);
+    beforeAttempt.abort(new Error('cancel before attempt'));
+    await expect(iterator.next()).rejects.toThrow('cancel before attempt');
+    expect(runs).toBe(0);
+
+    const duringRetry = new AbortController();
+    const retryCtx = makeCtx();
+    retryCtx.signal = duringRetry.signal;
+    const resetState = vi.fn();
+    const wrapped = withRetry(inner, {
+      maxAttempts: 3,
+      baseDelayMs: 0,
+      onRetry: () => duringRetry.abort(new Error('callback cancelled')),
+      resetState,
+    });
+    await expect(async () => {
+      for await (const _ of wrapped.run(retryCtx)) {
+        // drain
+      }
+    }).rejects.toThrow('callback cancelled');
+    expect(runs).toBe(1);
+    expect(resetState).not.toHaveBeenCalled();
   });
 
   it('clears prior ctx.stop before each inner run', async () => {

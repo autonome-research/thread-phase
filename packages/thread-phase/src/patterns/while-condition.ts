@@ -26,7 +26,7 @@ export interface WhileConditionOptions<TCtx extends BasePipelineContext> {
   predicate: (ctx: TCtx) => boolean | Promise<boolean>;
   /** Phases to run each iteration. */
   body: Phase<TCtx>[];
-  /** Hard cap on iterations to prevent runaway loops. Default: 10. */
+  /** Hard cap on iterations to prevent runaway loops. Default: 10; must be a positive safe integer. */
   maxIterations?: number;
 }
 
@@ -35,6 +35,9 @@ export function whileCondition<TCtx extends BasePipelineContext>(
   options: WhileConditionOptions<TCtx>,
 ): Phase<TCtx> {
   const max = options.maxIterations ?? 10;
+  if (!Number.isSafeInteger(max) || max < 1) {
+    throw new RangeError('whileCondition maxIterations must be a positive safe integer');
+  }
 
   return {
     name: phaseName,
@@ -42,7 +45,9 @@ export function whileCondition<TCtx extends BasePipelineContext>(
       let iterations = 0;
 
       while (iterations < max) {
+        if (ctx.signal?.aborted) return;
         const shouldContinue = await options.predicate(ctx);
+        if (ctx.signal?.aborted) return;
         if (!shouldContinue) {
           yield {
             type: 'data',
@@ -59,9 +64,10 @@ export function whileCondition<TCtx extends BasePipelineContext>(
           detail: `${iterations + 1}/${max}`,
         };
 
-        for (const phase of options.body) {
-          yield* phase.run(ctx);
-          if (ctx.stop) return;
+        for (let index = 0; index < options.body.length; index++) {
+          if (ctx.signal?.aborted) return;
+          yield* options.body[index]!.run(ctx);
+          if (ctx.stop || ctx.signal?.aborted) return;
         }
 
         iterations++;

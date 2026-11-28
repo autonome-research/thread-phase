@@ -25,12 +25,15 @@ export interface AccumulatedRound {
   toolCalls: ToolCall[];
   finishReason: FinishReason;
   usage: UsageInfo;
+  hasToolCallDeltas: boolean;
+  toolCallError?: string;
 }
 
 interface ToolCallBuffer {
   id: string;
   name: string;
   argsBuffer: string;
+  sawArguments: boolean;
 }
 
 /**
@@ -93,6 +96,7 @@ export async function consumeStream(
     toolCalls: [],
     finishReason: 'unknown',
     usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    hasToolCallDeltas: false,
   };
   // Tool calls stream as deltas keyed by index. Build them up by index, then
   // flatten to ToolCall[] at the end.
@@ -127,17 +131,21 @@ export async function consumeStream(
       onContentDelta(delta.content);
     }
 
-    if (delta?.tool_calls) {
+    if (delta?.tool_calls?.length) {
+      out.hasToolCallDeltas = true;
       for (const tcDelta of delta.tool_calls) {
         const idx = tcDelta.index;
         let buf = toolBuffers.get(idx);
         if (!buf) {
-          buf = { id: '', name: '', argsBuffer: '' };
+          buf = { id: '', name: '', argsBuffer: '', sawArguments: false };
           toolBuffers.set(idx, buf);
         }
         if (tcDelta.id) buf.id = tcDelta.id;
         if (tcDelta.function?.name) buf.name = tcDelta.function.name;
-        if (tcDelta.function?.arguments) buf.argsBuffer += tcDelta.function.arguments;
+        if (tcDelta.function?.arguments !== undefined) {
+          buf.sawArguments = true;
+          buf.argsBuffer += tcDelta.function.arguments;
+        }
       }
     }
 
@@ -150,17 +158,20 @@ export async function consumeStream(
   const indices = [...toolBuffers.keys()].sort((a, b) => a - b);
   for (const idx of indices) {
     const buf = toolBuffers.get(idx)!;
-    if (!buf.id || !buf.name) {
-      // Malformed tool call delta — skip rather than corrupt the loop.
+    if (!buf.id || !buf.name || !buf.sawArguments) {
+      out.toolCallError ??= `incomplete tool call at index ${idx}`;
       continue;
     }
-    let input: Record<string, unknown> = {};
     try {
-      input = buf.argsBuffer ? JSON.parse(buf.argsBuffer) : {};
+      const input: unknown = JSON.parse(buf.argsBuffer);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        out.toolCallError ??= `tool call arguments at index ${idx} must be a JSON object`;
+        continue;
+      }
+      out.toolCalls.push({ id: buf.id, name: buf.name, input: input as Record<string, unknown> });
     } catch {
-      input = { _raw: buf.argsBuffer };
+      out.toolCallError ??= `invalid JSON arguments for tool call at index ${idx}`;
     }
-    out.toolCalls.push({ id: buf.id, name: buf.name, input });
   }
 
   return out;

@@ -4,6 +4,10 @@ All notable changes to this package are documented here.
 
 ## [Unreleased]
 
+### Documentation
+
+- Documented that run/serve do not automatically enable durable job storage, that shutdown drains active work, and that the health server binds loopback. Updated the locked-version guidance and command list.
+
 ## [6.2.0] — 2026-10-01
 
 - Locked-version release consuming core v6.2.0 with optional TypeSafe System One evaluation phases. CLI behavior is unchanged.

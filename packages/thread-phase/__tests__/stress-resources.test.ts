@@ -253,9 +253,9 @@ describe('whileCondition: outer orchestrator enforces cancellation after composi
       collect(runPipeline([loop], makeCtx(), { signal: controller.signal })),
     ).rejects.toMatchObject({ name: 'AbortError' });
 
-    // The composite pattern is still responsible for prompt mid-loop abort
-    // checks, but the outer orchestrator cannot emit a successful done frame.
-    expect(iterations).toBe(MAX);
+    // The composite stops before the next iteration; the outer orchestrator
+    // still emits cancellation rather than a successful done frame.
+    expect(iterations).toBe(1);
   });
 });
 

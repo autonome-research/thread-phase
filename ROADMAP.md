@@ -41,6 +41,12 @@ Completed:
 
 Remaining P0 merge/tag/publication work from the v6.1 candidate era is finished. Historical GitHub Release backfilling is tracked separately in #8 and does not make 6.1.0 unpublished.
 
+## Unreleased hardening after v6.2.0
+
+Implemented with offline regression coverage: request-scoped raw inference retries, fail-closed tool batches, ACP cancellation escalation, retry/checkpoint composition, parallel iterator cleanup, falsy exception handling, loop/branch cancellation, trigger setup isolation, and Pi session-file continuation. Added Pi/Codex CLI conformance tests, root CI, minimum-runtime package smoke, and checked consumer guidance. These changes are not in the immutable v6.2.0 tag or npm release.
+
+Preserved boundaries: context/artifact restoration remains caller-owned; nested resume keys are not automatically forwarded; event queues are not globally bounded; HTTP hooks require separately secured external exposure. npm publication still requires authorized registry access. See package changelogs for current changes rather than historical candidate checklists.
+
 ## P1 — adoption-critical developer experience
 
 1. Publish a reusable custom `JobStore` conformance kit.

@@ -20,6 +20,16 @@ thread-phase is designed for two shapes:
 
 It's also useful as a standalone pipeline runner (`JobRunner` + sqlite event log + SSE streaming) for batch-processing workloads that don't need either of the above.
 
+## Operational boundaries
+
+- Checkpoint resume skips completed phases only; callers restore context, artifacts, Thread and memory. It is not an exactly-once external-effect transaction. Nested resume keys are not automatically forwarded to inner pipelines.
+- `AgentRun.result` resolves for failures too. Check `finishReason` and actual postconditions; translate failed results into a phase failure deliberately. `verifyResult` rejection in the raw runner produces an error result, not a rejected promise.
+- Raw runner retries are per provider request, only before consuming any stream chunk. Completed tool rounds are retained; tools are never automatically replayed. Whole-phase retries still require idempotency. Truncated/incomplete/malformed tool batches do not execute.
+- `parallelPhases` shares mutable context. Keep writes disjoint; early iterator close aborts and awaits started branches. Work that ignores cancellation can delay cleanup. Loops and selected branches check cancellation between child phases.
+- The bounded event-persistence bridge does not globally bound adapter queues, SSE buffers, Thread history, or raw tool outputs. Consume streams and apply application-level payload/rate limits.
+- CLI `run`/`serve` do not automatically enable durable job persistence. Hook helpers bind loopback, but have no authentication, body-size limit or bounded request queue; validate inputs and secure any external exposure separately.
+- Prompted output schemas require an explicit validator. TypeSafe typing follows its SDK response contract rather than adding runtime answer validation. ACP token usage zeros mean unavailable accounting.
+
 ## Out of scope
 
 - DAG / graph framework features (cross-node dependency graphs, declarative edge routing, distributed scheduling). Use Temporal/LangGraph/Inngest, embedding thread-phase inside their nodes.

@@ -14,8 +14,11 @@
  *     output stream in arrival order.
  *   - If a sub-phase throws, sibling branches are cooperatively cancelled
  *     via an internal `AbortSignal` composed onto each branch's `ctx.signal`.
- *     Siblings still need to OBSERVE their signal to short-circuit awaits —
- *     between yields they bail immediately via the queue's error flag.
+ *     Siblings still need to OBSERVE their signal to short-circuit work; the
+ *     composite awaits every started branch before surfacing the error.
+ *   - If the consumer closes the event iterator early, all branches are
+ *     aborted and awaited so their `finally` cleanup runs. A branch that
+ *     ignores cancellation can delay iterator close.
  *   - If the outer `ctx.signal` aborts, every branch's composed signal
  *     aborts too. The composite then re-throws the first error encountered
  *     (or the outer abort).
@@ -70,7 +73,9 @@ export function parallelPhases<
       };
       const wait = () => new Promise<void>((r) => (resolveWaiter = r));
 
-      let errored: unknown = null;
+      let errored: unknown;
+      let didError = false;
+      let consumerClosed = false;
       let running = phases.length;
 
       const drain = async (phase: Phase<TCtx, TEvent>): Promise<void> => {
@@ -78,17 +83,15 @@ export function parallelPhases<
         // so sibling errors propagate as cancellation through ctx.signal.
         const branchCtx = withSignal(ctx, composedSignal);
         try {
+          if (composedSignal.aborted) return;
           for await (const ev of phase.run(branchCtx)) {
+            if (consumerClosed) return;
             queue.push(ev);
             wake();
-            // Do not short-circuit on `errored` — that would close the
-            // branch's generator before it had a chance to observe
-            // composedSignal cooperatively. Branches that check c.signal
-            // bail themselves; branches that don't run to completion (the
-            // documented cooperative-cancellation contract).
           }
         } catch (err) {
-          if (!errored) {
+          if (!didError) {
+            didError = true;
             errored = err;
             // First error fires the internal abort so siblings cancel too.
             internal.abort(err);
@@ -111,8 +114,12 @@ export function parallelPhases<
         }
 
         await allDone;
-        if (errored) throw errored;
+        if (didError) throw errored;
+        outerSignal?.throwIfAborted();
       } finally {
+        consumerClosed = true;
+        if (running > 0) internal.abort();
+        await allDone;
         if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
       }
     },

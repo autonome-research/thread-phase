@@ -223,12 +223,7 @@ export const injectResume = {
     return { ...cfg, resumeThreadId: token.data };
   },
 
-  /**
-   * Pi resumption uses on-disk session files. Accepts either
-   * `session-file` (preferred — the actual session path) or `opaque`
-   * (treated as a session id for SessionManager lookup; falls through
-   * unchanged so the caller can set continueSession themselves).
-   */
+  /** Pi resumption requires the actual on-disk session path. */
   pi(cfg: PiAgentConfig, token: ResumeToken): PiAgentConfig {
     if (token.kind === 'session-file') {
       return { ...cfg, resumeSessionFile: token.path };

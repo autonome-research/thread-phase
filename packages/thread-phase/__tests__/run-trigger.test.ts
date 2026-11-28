@@ -75,6 +75,69 @@ const tagPhase = (capture: string[]): Phase<Ctx> => ({
 });
 
 describe('runTrigger', () => {
+  const finiteTrigger = (): Trigger<number> => ({
+    name: 'finite',
+    async *start() {
+      for (const id of [1, 2]) yield { id, occurredAt: new Date().toISOString(), input: id };
+    },
+    async stop() {},
+  });
+
+  it.each(['factory', 'dispatch', 'start', 'complete'])('isolates %s failures and processes the next event', async (boundary) => {
+    const captured: string[] = [];
+    const onError = vi.fn();
+    const failFirst = (input: number) => { if (input === 1) throw undefined; };
+    const handle = runTrigger(finiteTrigger(), (input) => {
+      if (boundary === 'factory') failFirst(input);
+      return { phases: [tagPhase(captured)], ctx: makeCtx(input) };
+    }, {
+      onError,
+      onDispatchStart: async (event) => { if (boundary === 'dispatch') failFirst(event.id); },
+      onStart: async (event) => { if (boundary === 'start') failFirst(event.id); },
+      onComplete: async (event) => { if (boundary === 'complete') failFirst(event.id); },
+    });
+    await handle.done;
+    expect(onError).toHaveBeenCalledOnce();
+    expect(captured).toEqual(boundary === 'complete' ? ['1', '2'] : ['2']);
+  });
+
+  it('removes its external abort listener when the trigger exhausts', async () => {
+    const trigger = finiteTrigger();
+    const stop = vi.spyOn(trigger, 'stop');
+    const controller = new AbortController();
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    await runTrigger(trigger, () => ({ phases: [], ctx: makeCtx(1) }), { signal: controller.signal }).done;
+    expect(remove).toHaveBeenCalledWith('abort', expect.any(Function));
+    controller.abort();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('contains a rejecting error observer and retains the factory cancellation signal', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const controller = new AbortController();
+    controller.abort();
+    const captured: string[] = [];
+    const onError = vi.fn(async () => { throw new Error('observer failed'); });
+    try {
+      await runTrigger(finiteTrigger(), (input) => ({
+        phases: [tagPhase(captured)],
+        ctx: { ...makeCtx(input), signal: input === 1 ? controller.signal : undefined },
+      }), { onError }).done;
+      expect(captured).toEqual(['2']);
+      expect(onError).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledOnce();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each([1.5, NaN, Infinity])('rejects invalid concurrency %s before starting', (maxConcurrency) => {
+    const trigger = finiteTrigger();
+    const start = vi.spyOn(trigger, 'start');
+    expect(() => runTrigger(trigger, () => ({ phases: [], ctx: makeCtx(1) }), { maxConcurrency })).toThrow(RangeError);
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it('runs a pipeline per trigger event (inline mode)', async () => {
     const trigger = new ManualTrigger<string>();
     const captured: string[] = [];

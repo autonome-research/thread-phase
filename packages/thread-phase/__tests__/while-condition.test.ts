@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { whileCondition } from '../src/patterns/while-condition.js';
 import { PipelineCache } from '../src/cache.js';
+import { runPipeline } from '../src/orchestrator.js';
 import type {
   BasePipelineContext,
   Phase,
@@ -139,6 +140,63 @@ describe('whileCondition', () => {
 
     expect(ctx.count).toBe(10);
     expect(ctx.stop?.reason).toContain('max iterations (10)');
+  });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid maxIterations %p',
+    (maxIterations) => {
+      expect(() => whileCondition<Ctx>('loop', {
+        predicate: () => true,
+        body: [],
+        maxIterations,
+      })).toThrow('positive safe integer');
+    },
+  );
+
+  it('does not enter the first body phase when cancelled at the iteration event', async () => {
+    const controller = new AbortController();
+    const ctx = makeCtx();
+    ctx.signal = controller.signal;
+    let ran = false;
+    const loop = whileCondition<Ctx>('loop', {
+      predicate: () => true,
+      body: [{ name: 'effect', async *run() { ran = true; } }],
+    });
+    for await (const _ of loop.run(ctx)) controller.abort();
+    expect(ran).toBe(false);
+  });
+
+  it('checks cancellation between body phases', async () => {
+    const controller = new AbortController();
+    const reason = new Error('cancel body');
+    const first: Phase<Ctx> = {
+      name: 'first',
+      async *run(ctx) {
+        ctx.log?.push('first');
+        controller.abort(reason);
+        yield { type: 'phase', phase: 'first' };
+      },
+    };
+    const second: Phase<Ctx> = {
+      name: 'second',
+      async *run(ctx) {
+        ctx.log?.push('second');
+      },
+    };
+    const loop = whileCondition<Ctx>('loop', {
+      predicate: () => true,
+      body: [first, second],
+      maxIterations: 2,
+    });
+    const ctx = makeCtx();
+    ctx.signal = controller.signal;
+
+    await expect(async () => {
+      for await (const _ of runPipeline([loop], ctx, { signal: controller.signal })) {
+        // drain
+      }
+    }).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ctx.log).toEqual(['first']);
   });
 
   it('runs body phases sequentially within an iteration', async () => {

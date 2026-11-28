@@ -36,7 +36,9 @@ export function match<TCtx extends BasePipelineContext, K extends string>(
   return {
     name: phaseName,
     async *run(ctx) {
+      if (ctx.signal?.aborted) return;
       const key = await options.selector(ctx);
+      if (ctx.signal?.aborted) return;
 
       let chosen: Phase<TCtx>[] | undefined;
       let taken: string;
@@ -63,8 +65,9 @@ export function match<TCtx extends BasePipelineContext, K extends string>(
 
       if (!chosen) return;
 
-      for (const phase of chosen) {
-        yield* phase.run(ctx);
+      for (let index = 0; index < chosen.length; index++) {
+        if (ctx.signal?.aborted) return;
+        yield* chosen[index]!.run(ctx);
         if (ctx.stop) return;
       }
     },

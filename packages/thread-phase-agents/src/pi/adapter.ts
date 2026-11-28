@@ -75,10 +75,7 @@ export interface PiAgentConfig {
    * 'session-file' }` on agent_start and agent_end.
    */
   resumeSessionFile?: string;
-  /**
-   * Continue the most recent session in cwd. Equivalent to passing
-   * `continueSession: true` to `createAgentSession`.
-   */
+  /** Continue the most recent session in cwd via `SessionManager.continueRecent`. */
   continueSession?: boolean;
   /**
    * Pi model object — pass `getModel('provider', 'model')` from
@@ -90,7 +87,7 @@ export interface PiAgentConfig {
   thinkingLevel?: 'low' | 'medium' | 'high';
   /**
    * Additional options forwarded to `createAgentSession`. Use this to
-   * pass tools, customTools, extensions, auth storage, etc.
+   * pass tools, customTools, resource loaders, auth storage, etc.
    */
   sessionOptions?: Record<string, unknown>;
   /**
@@ -140,8 +137,25 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
   async function runOnce(): Promise<AgentRunResult> {
     let resumeToken: ResumeToken | undefined = config.resumeSessionFile
       ? { kind: 'session-file', path: config.resumeSessionFile }
-      : undefined;
+      : sessionFileToken(config.session as PiSessionLike | undefined);
     queue.push({ type: 'agent_start', source, traceId, resumeToken });
+
+    if (compositeSignal.aborted) {
+      if (config.session) {
+        await settleCleanup(() => (config.session as PiSessionLike).abort());
+      }
+      turns.close();
+      queue.push({ type: 'agent_end', source, traceId, reason: 'aborted', resumeToken });
+      hasEnded = true;
+      queue.close();
+      return {
+        text: '',
+        finishReason: 'aborted',
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        executedToolCalls: [],
+        resumeToken,
+      };
+    }
 
     const effectivePrompt = config.outputSchema
       ? `${config.prompt}\n\n${applyStructuredOutputPrompt('', config.outputSchema)}`
@@ -152,11 +166,13 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
     let inputTokens = 0;
     let outputTokens = 0;
     const executedToolCalls: ToolCall[] = [];
-    let sessionId: string | undefined;
     let ownsSession = false;
+    let session: PiSessionLike | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let abortPromise: Promise<void> | undefined;
+    let onAbort: (() => void) | undefined;
 
     try {
-      let session: PiSessionLike;
       if (config.session) {
         session = config.session as PiSessionLike;
       } else {
@@ -175,21 +191,45 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
         if (typeof factory !== 'function') {
           throw new Error('@earendil-works/pi-coding-agent: createAgentSession not exported');
         }
-        const result = await factory({
-          cwd: config.cwd ?? process.cwd(),
-          continueSession: config.continueSession,
-          resumeSessionFile: config.resumeSessionFile,
+        const cwd = config.cwd ?? process.cwd();
+        const sessionOptions: Record<string, unknown> = {
+          cwd,
           model: config.model,
           thinkingLevel: config.thinkingLevel,
           ...config.sessionOptions,
-        });
+        };
+        if (config.resumeSessionFile) {
+          sessionOptions.sessionManager = piModule.SessionManager.open(config.resumeSessionFile);
+        } else if (config.continueSession) {
+          sessionOptions.sessionManager = piModule.SessionManager.continueRecent(cwd);
+        }
+        const result = await factory(sessionOptions);
         session = result.session as PiSessionLike;
         ownsSession = true;
       }
-      activeSession = session;
+      const currentSession = session;
+      activeSession = currentSession;
+      resumeToken = sessionFileToken(currentSession) ?? resumeToken;
+
+      if (compositeSignal.aborted) {
+        await settleCleanup(() => currentSession.abort());
+        if (ownsSession) await settleCleanup(() => currentSession.dispose());
+        activeSession = null;
+        turns.close();
+        queue.push({ type: 'agent_end', source, traceId, reason: 'aborted', resumeToken });
+        hasEnded = true;
+        queue.close();
+        return {
+          text: '',
+          finishReason: 'aborted',
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          executedToolCalls: [],
+          resumeToken,
+        };
+      }
 
       // Subscribe and translate events.
-      const unsubscribe = session.subscribe((event: PiAgentSessionEvent) => {
+      unsubscribe = currentSession.subscribe((event: PiAgentSessionEvent) => {
         try {
           translateEvent(event);
         } catch (err) {
@@ -232,7 +272,6 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
                   transient: false,
                 });
               }
-              if (typeof last.sessionId === 'string') sessionId = last.sessionId;
             }
             turns.native('pi:agent_end', event);
             return;
@@ -321,12 +360,8 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
       }
 
       // Wire abort. Pi's session.abort() is async and graceful.
-      const onAbort = (): void => {
-        try {
-          void session.abort();
-        } catch {
-          // best-effort
-        }
+      onAbort = (): void => {
+        abortPromise ??= settleCleanup(() => currentSession.abort());
       };
       if (compositeSignal.aborted) {
         onAbort();
@@ -335,7 +370,7 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
       }
 
       try {
-        await session.prompt(effectivePrompt);
+        await currentSession.prompt(effectivePrompt);
       } catch (err) {
         queue.push({
           type: 'error',
@@ -344,26 +379,21 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
           error: serializeError(err),
           transient: false,
         });
-        if (compositeSignal.aborted && finishReason === 'unknown') {
-          finishReason = 'aborted';
-        } else if (finishReason === 'unknown') {
-          finishReason = 'error';
-        }
+        finishReason = compositeSignal.aborted ? 'aborted' : 'error';
       }
 
-      unsubscribe();
+      await abortPromise;
+      if (onAbort) compositeSignal.removeEventListener('abort', onAbort);
+      await settleCleanup(() => unsubscribe?.());
+      unsubscribe = undefined;
 
       // If agent_end never fired (rare), close the accumulator.
       turns.close();
 
-      if (finishReason === 'unknown' && compositeSignal.aborted) {
+      if (compositeSignal.aborted) {
         finishReason = 'aborted';
       }
-      if (sessionId) {
-        // Pi sessions can be looked up by id via SessionManager. Surface
-        // the id alongside the session file when available.
-        resumeToken = { kind: 'opaque', data: sessionId };
-      }
+      resumeToken = sessionFileToken(currentSession) ?? resumeToken;
 
       let parsed: unknown = undefined;
       let parseError: SerializableError | undefined = undefined;
@@ -383,12 +413,9 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
       queue.close();
 
       if (ownsSession) {
-        try {
-          session.dispose();
-        } catch {
-          // ignore disposal errors
-        }
+        await settleCleanup(() => currentSession.dispose());
       }
+      activeSession = null;
 
       return {
         text: assembledText,
@@ -405,6 +432,15 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
       };
     } catch (err) {
       const aborted = compositeSignal.aborted;
+      await abortPromise;
+      if (onAbort) compositeSignal.removeEventListener('abort', onAbort);
+      await settleCleanup(() => unsubscribe?.());
+      if (ownsSession && session) {
+        const ownedSession = session;
+        await settleCleanup(() => ownedSession.dispose());
+      }
+      activeSession = null;
+      resumeToken = sessionFileToken(session) ?? resumeToken;
       turns.close();
       queue.push({
         type: 'error',
@@ -420,8 +456,12 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
       return {
         text: assembledText,
         finishReason: reason,
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        executedToolCalls: [],
+        usage: {
+          promptTokens: inputTokens,
+          completionTokens: outputTokens,
+          totalTokens: inputTokens + outputTokens,
+        },
+        executedToolCalls,
         resumeToken,
       };
     }
@@ -463,6 +503,18 @@ function createPiAdapter(config: PiAgentConfig, options: AgentRunOptions = {}): 
   return run as AgentRun;
 }
 
+function sessionFileToken(session: PiSessionLike | undefined): ResumeToken | undefined {
+  return session?.sessionFile ? { kind: 'session-file', path: session.sessionFile } : undefined;
+}
+
+async function settleCleanup(action: () => void | Promise<void>): Promise<void> {
+  try {
+    await action();
+  } catch {
+    // Cleanup must not replace the run's outcome.
+  }
+}
+
 function mapStopReason(reason: unknown): AgentRunResult['finishReason'] {
   if (typeof reason !== 'string') return 'unknown';
   switch (reason) {
@@ -486,12 +538,13 @@ function mapStopReason(reason: unknown): AgentRunResult['finishReason'] {
 // ---------------------------------------------------------------------------
 
 interface PiSessionLike {
+  readonly sessionFile?: string;
   subscribe(listener: (event: PiAgentSessionEvent) => void): () => void;
   prompt(text: string, options?: unknown): Promise<void>;
   steer(text: string, images?: unknown): Promise<void>;
   followUp(text: string, images?: unknown): Promise<void>;
-  abort(): Promise<void>;
-  dispose(): void;
+  abort(): void | Promise<void>;
+  dispose(): void | Promise<void>;
 }
 
 type PiAgentSessionEvent = AgentSessionEvent;
@@ -499,7 +552,6 @@ type PiAgentSessionEvent = AgentSessionEvent;
 interface PiAssistantMessage {
   stopReason?: string;
   errorMessage?: string;
-  sessionId?: string;
   usage?: { input?: number; output?: number };
 }
 

@@ -7,4 +7,5 @@ dist/
 .vscode/
 .idea/
 coverage/
+.package-smoke-artifacts/
 *.tsbuildinfo

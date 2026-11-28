@@ -25,9 +25,9 @@ import type { BasePipelineContext, Phase, PipelineEvent } from '../phase.js';
 import { abortableSleep } from '../internal/sleep.js';
 
 export interface WithRetryOptions<TCtx extends BasePipelineContext> {
-  /** Maximum total attempts including the first. Default: 3. */
+  /** Maximum total attempts including the first. Default: 3; must be a positive safe integer. */
   maxAttempts?: number;
-  /** Base delay for exponential backoff, in milliseconds. Default: 1000. */
+  /** Base delay for exponential backoff, in milliseconds. Default: 1000; must be finite and non-negative. */
   baseDelayMs?: number;
   /** Decide whether the most recent attempt counts as a failure. Default: ctx.stop is set OR an error was thrown. */
   isFailure?: (ctx: TCtx, error?: unknown) => boolean;
@@ -43,21 +43,29 @@ export function withRetry<TCtx extends BasePipelineContext>(
 ): Phase<TCtx> {
   const maxAttempts = options.maxAttempts ?? 3;
   const baseDelay = options.baseDelayMs ?? 1000;
-  const isFailure =
-    options.isFailure ?? ((ctx, error) => error !== undefined || ctx.stop !== undefined);
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError('withRetry maxAttempts must be a positive safe integer');
+  }
+  if (!Number.isFinite(baseDelay) || baseDelay < 0) {
+    throw new RangeError('withRetry baseDelayMs must be a non-negative finite number');
+  }
 
   return {
     name: phase.name,
+    checkpointKey: phase.checkpointKey,
     async *run(ctx) {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        ctx.signal?.throwIfAborted();
         yield {
           type: 'data',
           key: `${phase.name}.attempt`,
           value: { attempt, maxAttempts },
         };
+        ctx.signal?.throwIfAborted();
 
         const stopBefore = ctx.stop;
-        let thrown: unknown = undefined;
+        let didThrow = false;
+        let thrown: unknown;
 
         try {
           // Clear ctx.stop so the inner phase has a clean slate; restore on
@@ -66,10 +74,15 @@ export function withRetry<TCtx extends BasePipelineContext>(
           ctx.stop = undefined;
           yield* phase.run(ctx);
         } catch (err) {
+          didThrow = true;
           thrown = err;
         }
 
-        const failed = isFailure(ctx, thrown);
+        ctx.signal?.throwIfAborted();
+        const failed = options.isFailure
+          ? options.isFailure(ctx, thrown)
+          : didThrow || ctx.stop !== undefined;
+        ctx.signal?.throwIfAborted();
 
         if (!failed) {
           // Success — but only if the inner phase didn't deliberately stop
@@ -80,16 +93,19 @@ export function withRetry<TCtx extends BasePipelineContext>(
 
         if (attempt === maxAttempts) {
           // Exhausted — propagate the failure mode the inner phase used.
-          if (thrown !== undefined) {
+          if (didThrow) {
             throw thrown;
           }
-          // ctx.stop is already set by the inner phase; leave it.
+          // A predicate-only failure must not turn into a successful checkpoint.
+          if (!ctx.stop) throw new Error(`${phase.name}: max attempts (${maxAttempts}) reached`);
           return;
         }
 
         options.onRetry?.(ctx, attempt, thrown);
+        ctx.signal?.throwIfAborted();
         ctx.stop = stopBefore; // restore upstream stop, if any
         options.resetState?.(ctx);
+        ctx.signal?.throwIfAborted();
 
         const delay = baseDelay * 2 ** (attempt - 1);
         // ctx.signal is wired by runPipeline; if the caller aborts during a

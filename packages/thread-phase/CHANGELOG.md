@@ -4,6 +4,19 @@ All notable changes to thread-phase will be documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- Raw inference retries now repeat only a provider request before any stream chunk is consumed, preserving completed tool rounds. Backoff observes cancellation; retry counts must be non-negative safe integers. Tool failures are not retried and all started siblings settle before return.
+- Truncated, incomplete, malformed or unsafe-finish tool batches do not execute. JSON arguments must be objects; malformed arguments no longer become executable `_raw` input. Started tool calls remain accounted for on batch failure.
+- `withRetry` preserves checkpoint metadata, distinguishes thrown `undefined`, rejects predicate-only exhaustion as failure, validates limits and observes cancellation between attempts/callbacks. `parallelPhases` preserves falsy errors, surfaces outer cancellation to direct consumers and aborts/awaits producers on early iterator close. Loops and branches observe cancellation between child phases and progress events.
+- Trigger factory/setup and asynchronous callback failures are isolated per event; failing error observers cannot terminate intake. External abort listeners are removed when intake settles. Factory-provided cancellation signals are preserved. The existing non-positive concurrency clamp is retained; non-finite/fractional caps are rejected.
+- The slow multi-writer SQLite stress test has its own 15-second timeout, allowing the normal suite to run without a global override.
+
+### Maintenance
+
+- Restored repository-root CI with Node 22/24/26 validation and a Node 22.5 packed-runtime smoke; added a reusable clean-package consumer check without model calls.
+- Replaced stale consumer guides/skills with checked 6.x guidance, clarified runtime limits and historical release evidence, and updated transitive `fast-uri` to 3.1.9 for current production audit advisories.
+
 ## [6.2.0] — 2026-10-01
 
 ### Added

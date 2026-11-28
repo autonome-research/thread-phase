@@ -21,6 +21,7 @@
  */
 
 import type {
+  ChatCompletionChunk,
   ChatCompletionCreateParamsStreaming,
 } from 'openai/resources/chat/completions.js';
 
@@ -28,6 +29,7 @@ import type {
   Message,
   AssistantMessage,
   ToolCall,
+  ToolResult,
 } from '../messages.js';
 import {
   TokenBudgetTracker,
@@ -53,6 +55,7 @@ import { toOpenAIMessages, toOpenAITools } from './openai-adapter.js';
 import { consumeStream, looksLikeToolCallText } from './stream-consumer.js';
 import { isRetryableError, isAbortError } from './retry.js';
 import { toErrorMessage } from '../internal/error-message.js';
+import { abortableSleep } from '../internal/sleep.js';
 
 export async function runAgentWithTools(
   config: AgentConfig,
@@ -118,12 +121,14 @@ export async function runAgentWithTools(
     return finalize('', 'error');
   }
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      let localMessages: Message[] = [...initialMessages];
-      let forceOutput = false;
+  try {
+    if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
+      throw new RangeError('runAgentWithTools maxRetries must be a non-negative safe integer');
+    }
+    let localMessages: Message[] = [...initialMessages];
+    let forceOutput = false;
 
-      for (let round = 0; round < config.maxToolRounds; round++) {
+    for (let round = 0; round < config.maxToolRounds; round++) {
         if (signal?.aborted) {
           activity.push({ agent: label, action: 'aborted', detail: `aborted before round ${round}` });
           return finalize(
@@ -205,13 +210,48 @@ export async function runAgentWithTools(
           requestBody.tools = toOpenAITools(config.tools);
         }
 
-        const stream = await options.client.chat.completions.create(requestBody, {
-          signal,
-        });
-
-        const round_ = await consumeStream(stream, (delta) => {
-          emit?.({ type: 'content_delta', agent: label, delta });
-        });
+        let round_: Awaited<ReturnType<typeof consumeStream>> | undefined;
+        for (let providerAttempt = 0; providerAttempt <= maxRetries; providerAttempt++) {
+          let consumedChunk = false;
+          try {
+            const stream = await options.client.chat.completions.create(requestBody, {
+              signal,
+            });
+            const trackedStream: AsyncIterable<ChatCompletionChunk> = {
+              async *[Symbol.asyncIterator]() {
+                for await (const chunk of stream) {
+                  consumedChunk = true;
+                  yield chunk;
+                }
+              },
+            };
+            round_ = await consumeStream(trackedStream, (delta) => {
+              emit?.({ type: 'content_delta', agent: label, delta });
+            });
+            break;
+          } catch (err) {
+            if (
+              consumedChunk ||
+              providerAttempt >= maxRetries ||
+              !isRetryableError(err)
+            ) {
+              throw err;
+            }
+            const message = toErrorMessage(err);
+            const delay = 2000 + Math.random() * 3000;
+            activity.push({
+              agent: label,
+              action: 'retry',
+              detail: `Retrying provider request after ${message.slice(0, 60)}`,
+            });
+            // eslint-disable-next-line no-console
+            console.warn(
+              `[${label}] retryable provider error, waiting ${Math.round(delay)}ms: ${message.slice(0, 100)}`,
+            );
+            await abortableSleep(delay, signal);
+          }
+        }
+        if (!round_) throw new Error('provider request completed without a response');
 
         // Roll usage forward across rounds.
         cumulativeUsage.promptTokens += round_.usage.promptTokens;
@@ -256,9 +296,41 @@ export async function runAgentWithTools(
           finishReason: round_.finishReason,
         });
 
+        if (round_.hasToolCallDeltas && round_.finishReason !== 'tool_calls') {
+          activity.push({
+            agent: label,
+            action: 'invalid_tool_batch',
+            detail: `tool calls ignored because finish reason was ${round_.finishReason}`,
+          });
+          return finalize(assistantMsg.content, round_.finishReason === 'stop' ? 'error' : round_.finishReason);
+        }
+
+        if (round_.finishReason === 'tool_calls' && round_.toolCallError) {
+          activity.push({
+            agent: label,
+            action: 'invalid_tool_batch',
+            detail: round_.toolCallError,
+          });
+          return finalize(
+            JSON.stringify({ _error: true, message: round_.toolCallError }),
+            'error',
+          );
+        }
+
+        if (round_.finishReason === 'tool_calls' && assistantMsg.toolCalls.length === 0) {
+          const message = 'provider finished with tool_calls but supplied no complete tool calls';
+          activity.push({ agent: label, action: 'invalid_tool_batch', detail: message });
+          return finalize(JSON.stringify({ _error: true, message }), 'error');
+        }
+
         // No tool calls → final output, return.
         if (assistantMsg.toolCalls.length === 0) {
           return finalize(assistantMsg.content, round_.finishReason);
+        }
+
+        if (signal?.aborted) {
+          activity.push({ agent: label, action: 'aborted', detail: 'aborted before tool execution' });
+          return finalize(assistantMsg.content, 'error');
         }
 
         // Log tool calls + emit lifecycle events.
@@ -278,25 +350,39 @@ export async function runAgentWithTools(
         // long-running tool implementations can cancel cooperatively
         // rather than running to completion before the next round's
         // between-round abort check fires.
-        const results = await Promise.all(
-          assistantMsg.toolCalls.map((tc) =>
-            options.toolExecutor.execute(tc.name, tc.id, tc.input, options.signal),
-          ),
+        const settled = await Promise.allSettled(
+          assistantMsg.toolCalls.map(async (tc) => {
+            signal?.throwIfAborted();
+            executedToolCalls.push(tc);
+            return options.toolExecutor.execute(tc.name, tc.id, tc.input, signal);
+          }),
         );
 
-        // --- Layer 1: cap each tool result ---
-        for (let i = 0; i < results.length; i++) {
-          const r = results[i]!;
+        const results: ToolResult[] = [];
+        let toolFailed = false;
+        let toolError: unknown;
+
+        // --- Layer 1: cap each successful tool result ---
+        for (let i = 0; i < settled.length; i++) {
+          const outcome = settled[i]!;
           const tc = assistantMsg.toolCalls[i]!;
+          if (outcome.status === 'rejected') {
+            if (!toolFailed) toolError = outcome.reason;
+            toolFailed = true;
+            continue;
+          }
+          const r = outcome.value;
           r.content = resultCapper.cap(r.content, tc.name, tc.id, cache);
           activity.push({
             agent: label,
             action: `result:${tc.name}`,
             detail: `${r.content.length} chars — ${r.content.slice(0, 80).replace(/\n/g, ' ')}`,
           });
-          executedToolCalls.push(tc);
+          results.push(r);
           emit?.({ type: 'tool_call_complete', agent: label, toolCall: tc, result: r });
         }
+
+        if (toolFailed) throw toolError;
 
         // Append tool-result messages.
         for (const r of results) {
@@ -308,50 +394,32 @@ export async function runAgentWithTools(
         }
       }
 
-      // Round budget exhausted with no final text output.
-      activity.push({ agent: label, action: 'max_rounds_reached' });
+    // Round budget exhausted with no final text output.
+    activity.push({ agent: label, action: 'max_rounds_reached' });
 
-      const lastAssistant = [...localMessages]
-        .reverse()
-        .find((m): m is AssistantMessage => m.role === 'assistant');
+    const lastAssistant = [...localMessages]
+      .reverse()
+      .find((m): m is AssistantMessage => m.role === 'assistant');
 
-      // We ran out of rounds while the model still wanted to call tools.
-      // Surface that as 'length'-adjacent: incomplete from the model's
-      // perspective, even if the wire-level reason was 'tool_calls'.
-      return finalize(lastAssistant?.content ?? '{}', 'length');
-    } catch (err: unknown) {
-      const message = toErrorMessage(err);
+    // We ran out of rounds while the model still wanted to call tools.
+    // Surface that as 'length'-adjacent: incomplete from the model's
+    // perspective, even if the wire-level reason was 'tool_calls'.
+    return finalize(lastAssistant?.content ?? '{}', 'length');
+  } catch (err: unknown) {
+    const message = toErrorMessage(err);
 
-      if (isAbortError(err)) {
-        activity.push({ agent: label, action: 'aborted', detail: message.slice(0, 120) });
-        return finalize('', 'error');
-      }
-
-      activity.push({ agent: label, action: 'error', detail: message.slice(0, 120) });
-
-      if (attempt < maxRetries && isRetryableError(err)) {
-        const delay = 2000 + Math.random() * 3000;
-        activity.push({
-          agent: label,
-          action: 'retry',
-          detail: `Retrying after ${message.slice(0, 60)}`,
-        });
-        // eslint-disable-next-line no-console
-        console.warn(
-          `[${label}] retryable error, waiting ${Math.round(delay)}ms: ${message.slice(0, 100)}`,
-        );
-        await new Promise((r) => setTimeout(r, delay));
-        continue;
-      }
-
-      // eslint-disable-next-line no-console
-      console.error(`[${label}] agent failed (attempt ${attempt + 1}):`, message);
-      return finalize(
-        JSON.stringify({ _error: true, message }),
-        'error',
-      );
+    if (isAbortError(err)) {
+      activity.push({ agent: label, action: 'aborted', detail: message.slice(0, 120) });
+      return finalize('', 'error');
     }
-  }
 
-  return finalize('{}', 'error');
+    activity.push({ agent: label, action: 'error', detail: message.slice(0, 120) });
+
+    // eslint-disable-next-line no-console
+    console.error(`[${label}] agent failed:`, message);
+    return finalize(
+      JSON.stringify({ _error: true, message }),
+      'error',
+    );
+  }
 }

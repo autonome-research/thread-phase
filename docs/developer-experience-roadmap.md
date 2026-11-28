@@ -1,10 +1,10 @@
 # Developer Experience and Adoption Roadmap
 
-Status: active planning document for the v6.1 release candidate and subsequent adoption work
+Status: adoption planning after the v6.2.0 source release. The v6.1 candidate discussion below is historical release rationale; current work is listed in ROADMAP.md.
 
 thread-phase succeeds only if its lifecycle guarantees are understandable and its failure modes are actionable without reading the implementation. Correctness remains non-negotiable, but developer experience is part of correctness: ambiguous ownership failures, surprising versioning, difficult custom-store conformance, and opaque migration errors all increase adoption risk.
 
-This document records known shortcomings in the current candidate and turns them into an ordered adoption roadmap. It does not authorize merge, publication, tagging, or pushing.
+This document records adoption concerns and the historical v6.1 candidate rationale. Check implementation/tests before treating old candidate findings as active defects. It does not authorize merge, publication, tagging, or pushing.
 
 ## Release decisions
 
@@ -17,7 +17,7 @@ The work was initially prepared on a v5.1 candidate, but published `master` adva
 
 The authoritative symbol-by-symbol list and immutable baseline evidence are in [`unreleased-api-inventory.md`](./unreleased-api-inventory.md). The repository's stability policy defines patch releases as bug fixes with no public API additions.
 
-**Decision:** v6.1.0 is the active release line. The additive API is retained and forward-ported onto published v6.0.0 rather than attempting to release an obsolete v5 minor after v6 was already published.
+**Historical decision:** v6.1.0 was the release line for that work. The additive API is retained and forward-ported onto published v6.0.0 rather than attempting to release an obsolete v5 minor after v6 was already published.
 
 ## Current strengths to preserve
 

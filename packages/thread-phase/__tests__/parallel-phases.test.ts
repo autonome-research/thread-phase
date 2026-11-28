@@ -143,6 +143,84 @@ describe('parallelPhases', () => {
     expect(events).toHaveLength(3);
   });
 
+  it.each([undefined, null, false, 0, ''])('propagates falsy thrown values (%p)', async (thrown) => {
+    const failing: Phase<Ctx> = {
+      name: 'fail',
+      async *run() {
+        throw thrown;
+      },
+    };
+    let caught = false;
+    let actual: unknown;
+
+    try {
+      for await (const _ of parallelPhases('p', [failing]).run(makeCtx())) {
+        // drain
+      }
+    } catch (error) {
+      caught = true;
+      actual = error;
+    }
+
+    expect(caught).toBe(true);
+    expect(actual).toBe(thrown);
+  });
+
+  it('aborts and awaits producers when the consumer closes early', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let cleanedUp = false;
+    let branchSignal: AbortSignal | undefined;
+    const producer: Phase<Ctx> = {
+      name: 'producer',
+      async *run(ctx) {
+        branchSignal = ctx.signal;
+        try {
+          yield { type: 'phase', phase: 'producer', detail: 'first' };
+          await gate; // deliberately uncooperative until released
+          yield { type: 'phase', phase: 'producer', detail: 'second' };
+        } finally {
+          cleanedUp = true;
+        }
+      },
+    };
+
+    const iterator = parallelPhases('p', [producer]).run(makeCtx());
+    expect((await iterator.next()).done).toBe(false);
+    let closed = false;
+    const close = iterator.return().then(() => {
+      closed = true;
+    });
+
+    await Promise.resolve();
+    expect(branchSignal?.aborted).toBe(true);
+    expect(closed).toBe(false);
+    release();
+    await close;
+
+    expect(cleanedUp).toBe(true);
+    expect(closed).toBe(true);
+  });
+
+  it.each(['before', 'during'])('surfaces outer cancellation to direct consumers: %s', async (when) => {
+    const controller = new AbortController();
+    const reason = new Error('outer cancelled');
+    let started = false;
+    if (when === 'before') controller.abort(reason);
+    const phase: Phase<Ctx> = {
+      name: 'cooperative',
+      async *run() { started = true; controller.abort(reason); },
+    };
+    const ctx = makeCtx();
+    ctx.signal = controller.signal;
+    await expect(async () => {
+      for await (const _ of parallelPhases('p', [phase]).run(ctx)) { /* drain */ }
+    }).rejects.toBe(reason);
+    expect(started).toBe(when === 'during');
+  });
+
   it('lets siblings finish even when one sets ctx.stop', async () => {
     const stopper: Phase<Ctx> = {
       name: 'stopper',

@@ -7,6 +7,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -18,13 +20,27 @@ import { acpAgent, createAcpAdapter, type AcpAgentConfig } from '../src/acp/inde
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STUB = resolve(__dirname, 'fixtures/acp-stub-agent.mjs');
 
-function buildConfig(prompt = 'hello'): AcpAgentConfig {
+function buildConfig(
+  prompt = 'hello',
+  overrides: Partial<AcpAgentConfig> = {},
+): AcpAgentConfig {
   return {
     command: process.execPath, // node
     args: [STUB],
     cwd: __dirname,
     prompt,
+    ...overrides,
   };
+}
+
+async function waitForLog(path: string, marker: string): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const content = await readFile(path, 'utf8').catch(() => '');
+    if (content.includes(marker)) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`stub did not log ${marker}`);
 }
 
 async function collect(run: { events: AsyncIterable<AgentEvent> }): Promise<AgentEvent[]> {
@@ -61,12 +77,23 @@ describe('acpAgent — integration against stub agent', () => {
     }
   }, 10_000);
 
-  it('honors pre-aborted signal', async () => {
-    const controller = new AbortController();
-    controller.abort();
-    const run = acpAgent.adapter(buildConfig('hello'), { signal: controller.signal });
-    const result = await run.result;
-    expect(result.finishReason).toBe('aborted');
+  it('honors pre-aborted signal without spawning the child', async () => {
+    const dir = await mkdtemp(resolve(tmpdir(), 'acp-pre-abort-'));
+    const startedFile = resolve(dir, 'started');
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const run = acpAgent.adapter(
+        buildConfig('hello', { env: { ACP_STUB_STARTED_FILE: startedFile } }),
+        { signal: controller.signal },
+      );
+      const result = await run.result;
+      expect(result.finishReason).toBe('aborted');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await expect(access(startedFile)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }, 10_000);
 
   it('aborts an in-flight prompt via run.abort()', async () => {
@@ -76,6 +103,54 @@ describe('acpAgent — integration against stub agent', () => {
     setTimeout(() => run.abort(), 5);
     const result = await resultPromise;
     expect(result.finishReason).toBe('aborted');
+  }, 10_000);
+
+  it.each([
+    ['stubborn-initialize', 'stall:initialize'],
+    ['stubborn-new', 'stall:new'],
+    ['stubborn-prompt', 'stall:prompt'],
+  ])('forcefully cancels a child stalled in %s', async (mode, marker) => {
+    const dir = await mkdtemp(resolve(tmpdir(), 'acp-stubborn-'));
+    const startedFile = resolve(dir, 'pid');
+    const logFile = resolve(dir, 'events.log');
+    const cancelGraceMs = 40;
+    const killGraceMs = 80;
+    const run = acpAgent.adapter(
+      buildConfig('hello', {
+        args: [STUB, mode],
+        env: {
+          ACP_STUB_STARTED_FILE: startedFile,
+          ACP_STUB_LOG_FILE: logFile,
+        },
+        cancelGraceMs,
+        killGraceMs,
+      }),
+    );
+
+    try {
+      const resultPromise = run.result;
+      await waitForLog(logFile, marker);
+      const abortedAt = Date.now();
+      run.abort();
+      const result = await resultPromise;
+      const settledAt = Date.now();
+
+      expect(result.finishReason).toBe('aborted');
+      const log = await readFile(logFile, 'utf8');
+      const sigtermLine = log.split('\n').find((line) => line.startsWith('sigterm '));
+      expect(sigtermLine).toBeDefined();
+      const sigtermAt = Number(sigtermLine?.split(' ')[1]);
+      expect(sigtermAt - abortedAt).toBeGreaterThanOrEqual(cancelGraceMs - 15);
+      expect(settledAt - sigtermAt).toBeGreaterThanOrEqual(killGraceMs - 15);
+      expect(settledAt - abortedAt).toBeLessThan(2000);
+
+      const pid = Number(await readFile(startedFile, 'utf8'));
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      run.abort();
+      await run.result;
+      await rm(dir, { recursive: true, force: true });
+    }
   }, 10_000);
 
   it('surfaces stub stderr as native events', async () => {
@@ -91,6 +166,38 @@ describe('acpAgent — integration against stub agent', () => {
     );
     expect(stderr).toHaveLength(0);
   }, 10_000);
+
+  it('reports ACP tool_call events in executedToolCalls', async () => {
+    const run = acpAgent.adapter(buildConfig('please emit-tool'));
+    const [events, result] = await Promise.all([collect(run), run.result]);
+    const calls = events.filter(
+      (event): event is Extract<AgentEvent, { type: 'tool_call' }> =>
+        event.type === 'tool_call',
+    );
+
+    expect(calls).toHaveLength(1);
+    expect(result.executedToolCalls).toEqual([
+      { id: calls[0]?.id, name: calls[0]?.name, input: calls[0]?.input },
+    ]);
+  }, 10_000);
+
+  it.each(['tool-string', 'tool-array', 'tool-null', 'tool-content'])('retains non-object tool input accounting: %s', async (mode) => {
+    const run = acpAgent.adapter(buildConfig('please emit-tool', { args: [STUB, mode] }));
+    const [events, result] = await Promise.all([collect(run), run.result]);
+    const call = events.find((event) => event.type === 'tool_call');
+    expect(call?.type).toBe('tool_call');
+    if (call?.type !== 'tool_call') throw new Error('missing call');
+    expect(result.executedToolCalls).toEqual([{ id: call.id, name: call.name, input: { value: call.input } }]);
+  });
+
+  it.each(['cancelGraceMs', 'killGraceMs'] as const)('rejects invalid %s before spawning', async (option) => {
+    for (const value of [-1, Infinity, NaN, 2_147_483_648]) {
+      const run = acpAgent.adapter(buildConfig('hello', { command: 'must-not-spawn', [option]: value }));
+      const [events, result] = await Promise.all([collect(run), run.result]);
+      expect(result.finishReason).toBe('error');
+      expect(events).toContainEqual(expect.objectContaining({ type: 'error', error: expect.objectContaining({ name: 'RangeError' }) }));
+    }
+  });
 
   it('resolves with finishReason: "error" when the stub returns a JSON-RPC error', async () => {
     const run = acpAgent.adapter(buildConfig('please force-error'));

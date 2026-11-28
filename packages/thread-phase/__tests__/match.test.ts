@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { match } from '../src/patterns/match.js';
 import { PipelineCache } from '../src/cache.js';
+import { runPipeline } from '../src/orchestrator.js';
 import type {
   BasePipelineContext,
   Phase,
@@ -148,6 +149,43 @@ describe('match', () => {
     }
 
     expect(ctx.log).toEqual(['bug']);
+  });
+
+  it('does not enter the first phase when cancelled at the selection event', async () => {
+    const controller = new AbortController();
+    const ctx = makeCtx();
+    ctx.signal = controller.signal;
+    const routed = match<Ctx, 'a'>('route', {
+      selector: () => 'a', cases: { a: [tagPhase('effect')] },
+    });
+    for await (const _ of routed.run(ctx)) controller.abort();
+    expect(ctx.log).toEqual([]);
+  });
+
+  it('checks cancellation between phases in the selected case', async () => {
+    const controller = new AbortController();
+    const reason = new Error('cancel case');
+    const cancel: Phase<Ctx> = {
+      name: 'cancel',
+      async *run(ctx) {
+        ctx.log?.push('cancel');
+        controller.abort(reason);
+        yield { type: 'phase', phase: 'cancel' };
+      },
+    };
+    const m = match<Ctx, 'a'>('route', {
+      selector: () => 'a',
+      cases: { a: [cancel, tagPhase('after-cancel')] },
+    });
+    const ctx = makeCtx();
+    ctx.signal = controller.signal;
+
+    await expect(async () => {
+      for await (const _ of runPipeline([m], ctx, { signal: controller.signal })) {
+        // drain
+      }
+    }).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ctx.log).toEqual(['cancel']);
   });
 
   it('halts on ctx.stop set inside a case', async () => {

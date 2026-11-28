@@ -116,7 +116,7 @@ export interface AgentRunnerOptions {
   resultCapper?: ResultCapper;
   compressor?: CompressorStrategy;
   aggressiveCompressor?: CompressorStrategy;
-  /** Number of full retry attempts on retryable errors (default 1 = retry once). */
+  /** Retries per provider request before any stream chunk is consumed (default 1). */
   maxRetries?: number;
   /**
    * Cancellation signal. When aborted: the in-flight stream is cancelled

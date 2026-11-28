@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- ACP cancellation now escalates independently through cancel/SIGTERM/SIGKILL even if initialization or prompting never resolves; pre-aborted runs do not spawn. Cleanup waits for child exit and removes cancellation resources. All tool calls are retained in result accounting, wrapping non-object inputs as `{ value }`; token usage remains unavailable in ACP v1. Invalid cancellation grace settings fail before spawning.
+- Pi continuation now uses the supported SessionManager API and captures actual session-file tokens. Cancellation during startup skips prompting, and asynchronous abort/dispose rejections are contained. Cancellation remains authoritative over a late successful stop event.
+- Added offline Pi and Codex CLI conformance/lifecycle tests and stubborn-child ACP cancellation fixtures; no external model credentials or binaries are required.
+
 ## [6.2.0] — 2026-10-01
 
 - Locked-version release alongside core TypeSafe System One support. No adapter behavior changes; TypeSafe is a core evaluation phase, not an AgentAdapter.

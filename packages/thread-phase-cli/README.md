@@ -15,6 +15,7 @@ npm install -g @earendil-works/pi-coding-agent    # piAgent (Node.js >=22.19.0)
 ## Commands
 
 ```sh
+thread-phase init [name]             # scaffold a project
 thread-phase list                    # show registered extensions
 thread-phase list --verbose          # …plus structural details per entry
 thread-phase run <pipeline-name>     # invoke a pipeline once and exit
@@ -24,6 +25,8 @@ thread-phase serve --health-port N   # …with a /health endpoint on port N
 ```
 
 `run` replaces `npx tsx pipelines/foo.ts` once the pipeline is registered. `serve` is the systemd-unit / docker-container case — one long-running process per project hosting every triggered pipeline.
+
+Neither command automatically installs a persistent `JobRunner` or event store. For durable jobs, explicitly embed `JobRunner` or use an outer runtime. `serve` shutdown stops intake and waits for current pipelines; it does not impose a forceful cancellation deadline. Use fresh context factories for repeated invocations.
 
 ### `run --input`
 
@@ -39,7 +42,7 @@ Invalid JSON or unreadable files exit 1 with a clear stderr message.
 
 ### `serve --health-port`
 
-Opt-in health endpoint backed by `node:http`. While the serve loop is running it returns `200 {"status":"ok"}`. Once a shutdown signal arrives but pipelines are still draining it returns `503 {"status":"shutting_down"}`. The server stops listening when serve fully exits. Useful for k8s liveness/readiness probes or load-balancer drain checks.
+Opt-in health endpoint backed by `node:http`. While the serve loop is running it returns `200 {"status":"ok"}`. Once a shutdown signal arrives but pipelines are still draining it returns `503 {"status":"shutting_down"}`. The server stops listening when serve fully exits. It binds to `127.0.0.1`; use local/exec probes or a separately configured proxy, not a Kubernetes network probe that expects pod-IP binding.
 
 ## Extension layout
 
@@ -70,4 +73,4 @@ Useful for embedding the loader inside a larger runtime (a job queue worker, a T
 
 ## Stability
 
-Versions are locked across the thread-phase monorepo. CLI 2.x.x ships against thread-phase 2.x.x.
+Versions are locked across the thread-phase monorepo. CLI 6.x ships with the corresponding 6.x core and agents package versions.

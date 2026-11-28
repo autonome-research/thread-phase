@@ -190,26 +190,45 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
     let disposed = false;
     let stderrBuf = '';
     const collectedText: string[] = [];
+    const executedToolCalls: AgentRunResult['executedToolCalls'] = [];
+    // ACP v1 does not report token usage; zero means unknown, not measured zero.
+    const unknownUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     let activeSessionId: string | undefined;
+    let cancelSent = false;
+    let cancellationPromise: Promise<void> | null = null;
+    let cleanupPromise: Promise<void> | null = null;
+    let removeAbortListener = (): void => {};
 
-    const cleanup = async (): Promise<void> => {
-      if (disposed) return;
-      disposed = true;
-      transport?.dispose();
-      if (child && child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // already gone
-        }
-        await waitForExit(child, killGraceMs).catch(() => {
-          try {
-            child!.kill('SIGKILL');
-          } catch {
-            // already gone
-          }
-        });
+    const sendCancel = (): void => {
+      if (cancelSent || disposed || !activeSessionId || !transport) return;
+      cancelSent = true;
+      const params: CancelNotificationParams = { sessionId: activeSessionId };
+      try {
+        transport.notify(ACP_METHODS.cancel, params);
+      } catch {
+        // transport may already be down; process escalation still runs
       }
+    };
+
+    const beginCancellation = (): void => {
+      sendCancel();
+      if (!child || cancellationPromise) return;
+      cancellationPromise = cancelProcess(child, cancelGraceMs, killGraceMs);
+    };
+
+    const cleanup = (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      cleanupPromise = (async () => {
+        removeAbortListener();
+        disposed = true;
+        transport?.dispose();
+        if (cancellationPromise) {
+          await cancellationPromise;
+        } else if (child) {
+          await terminateProcess(child, killGraceMs);
+        }
+      })();
+      return cleanupPromise;
     };
 
     const fail = async (err: unknown, reason: 'error' | 'aborted'): Promise<AgentRunResult> => {
@@ -228,13 +247,22 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
       return {
         text: collectedText.join(''),
         finishReason: reason,
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        executedToolCalls: [],
+        usage: unknownUsage,
+        executedToolCalls,
         resumeToken,
       };
     };
 
     try {
+      for (const [name, value] of [['cancelGraceMs', cancelGraceMs], ['killGraceMs', killGraceMs]] as const) {
+        if (!Number.isFinite(value) || value < 0 || value > 2_147_483_647) {
+          throw new RangeError(`ACP ${name} must be between 0 and 2147483647 milliseconds`);
+        }
+      }
+      if (compositeSignal.aborted) {
+        return await fail(new Error('aborted before subprocess start'), 'aborted');
+      }
+
       // 1. Spawn subprocess.
       child = spawnAgent(config);
 
@@ -317,6 +345,14 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
         },
       });
 
+      const onAbort = (): void => beginCancellation();
+      removeAbortListener = (): void => compositeSignal.removeEventListener('abort', onAbort);
+      if (compositeSignal.aborted) {
+        beginCancellation();
+      } else {
+        compositeSignal.addEventListener('abort', onAbort, { once: true });
+      }
+
       // 3. Initialize handshake.
       const initReq: InitializeRequest = {
         protocolVersion: ACP_PROTOCOL_VERSION,
@@ -336,6 +372,7 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
       });
 
       if (compositeSignal.aborted) {
+        beginCancellation();
         return await fail(new Error('aborted before session creation'), 'aborted');
       }
 
@@ -366,32 +403,11 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
       resumeToken = { kind: 'opaque', data: activeSessionId };
 
       if (compositeSignal.aborted) {
+        beginCancellation();
         return await fail(new Error('aborted before prompt'), 'aborted');
       }
 
-      // 5. Wire cancel — send session/cancel when the composite aborts.
-      let cancelSent = false;
-      const sendCancel = (): void => {
-        // `disposed` short-circuits a late abort that races with cleanup —
-        // without the check, notify() runs on an already-disposed transport
-        // and the cancel is silently dropped (the agent subprocess stays
-        // running until its own SIGTERM grace expires).
-        if (cancelSent || disposed || !activeSessionId || !transport) return;
-        cancelSent = true;
-        const params: CancelNotificationParams = { sessionId: activeSessionId };
-        try {
-          transport.notify(ACP_METHODS.cancel, params);
-        } catch {
-          // transport may already be down; cleanup handles it
-        }
-      };
-      if (compositeSignal.aborted) {
-        sendCancel();
-      } else {
-        compositeSignal.addEventListener('abort', sendCancel, { once: true });
-      }
-
-      // 6. Prompt loop. The first iteration uses config.prompt; subsequent
+      // 5. Prompt loop. The first iteration uses config.prompt; subsequent
       // iterations drain followUpQueue (populated by SteerableAgentRun.followUp).
       // Loop exits when the queue is empty after a response, or on abort/error.
       let firstIteration = true;
@@ -423,6 +439,7 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
           );
         } catch (err) {
           const aborted = compositeSignal.aborted || cancelSent;
+          if (aborted) beginCancellation();
           return await fail(err, aborted ? 'aborted' : 'error');
         }
 
@@ -435,7 +452,7 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
         if (lastFinishReason === 'aborted') break;
       }
 
-      // 7. Synthesize result. resumeToken at this point points at the
+      // 6. Synthesize result. resumeToken at this point points at the
       // (potentially updated) session id.
       turns.close();
       pushEvent({ type: 'agent_end', source, traceId, reason: lastFinishReason, resumeToken });
@@ -446,12 +463,13 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
       return {
         text: collectedText.join(''),
         finishReason: lastFinishReason,
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        executedToolCalls: [],
+        usage: unknownUsage,
+        executedToolCalls,
         resumeToken,
       };
     } catch (err) {
       const aborted = compositeSignal.aborted;
+      if (aborted) beginCancellation();
       return await fail(err, aborted ? 'aborted' : 'error');
     }
 
@@ -475,11 +493,12 @@ function makeAcpRun(source: string, config: AcpAgentConfig, options: AgentRunOpt
           break;
         }
         case 'tool_call': {
-          turns.toolCall(
-            update.toolCallId,
-            update.title ?? update.kind ?? 'tool',
-            update.rawInput ?? update.content ?? null,
-          );
+          const name = update.title ?? update.kind ?? 'tool';
+          const input = update.rawInput ?? update.content ?? null;
+          turns.toolCall(update.toolCallId, name, input);
+          executedToolCalls.push({
+            id: update.toolCallId, name, input: isRecord(input) ? input : { value: input },
+          });
           break;
         }
         case 'tool_call_update': {
@@ -569,25 +588,64 @@ function spawnAgent(config: AcpAgentConfig): ChildProcessByStdio<Writable, Reada
   return child as ChildProcessByStdio<Writable, Readable, Readable>;
 }
 
+const POST_KILL_EXIT_GRACE_MS = 1000;
+
+async function cancelProcess(
+  child: ChildProcessByStdio<Writable, Readable, Readable | null>,
+  cancelGraceMs: number,
+  killGraceMs: number,
+): Promise<void> {
+  if (await waitForExit(child, cancelGraceMs)) return;
+  signalProcess(child, 'SIGTERM');
+  if (await waitForExit(child, killGraceMs)) return;
+  signalProcess(child, 'SIGKILL');
+  await waitForExit(child, POST_KILL_EXIT_GRACE_MS);
+}
+
+async function terminateProcess(
+  child: ChildProcessByStdio<Writable, Readable, Readable | null>,
+  killGraceMs: number,
+): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  signalProcess(child, 'SIGTERM');
+  if (await waitForExit(child, killGraceMs)) return;
+  signalProcess(child, 'SIGKILL');
+  await waitForExit(child, POST_KILL_EXIT_GRACE_MS);
+}
+
+function signalProcess(
+  child: ChildProcessByStdio<Writable, Readable, Readable | null>,
+  signal: NodeJS.Signals,
+): void {
+  try {
+    child.kill(signal);
+  } catch {
+    // already gone
+  }
+}
+
 function waitForExit(
   child: ChildProcessByStdio<Writable, Readable, Readable | null>,
   graceMs: number,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) {
-      resolve();
+      resolve(true);
       return;
     }
-    const t = setTimeout(() => {
+    const onExit = (): void => finish(true);
+    const timer = setTimeout(() => finish(false), Math.max(0, graceMs));
+    const finish = (exited: boolean): void => {
+      clearTimeout(timer);
       child.removeListener('exit', onExit);
-      reject(new Error('exit timeout'));
-    }, graceMs);
-    const onExit = (): void => {
-      clearTimeout(t);
-      resolve();
+      resolve(exited);
     };
     child.once('exit', onExit);
   });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function mapStopReason(reason: StopReason, aborted: boolean): AgentRunResult['finishReason'] {

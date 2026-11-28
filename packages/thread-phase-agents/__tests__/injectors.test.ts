@@ -5,8 +5,10 @@ import type { AcpAgentConfig } from '../src/acp/index.js';
 import type { AnthropicAgentConfig } from '../src/anthropic/index.js';
 import type { CodexAgentConfig } from '../src/codex/index.js';
 import type { ClaudeCodeAgentConfig } from '../src/claude-code/index.js';
+import type { CodexCliAgentConfig } from '../src/codex-cli/index.js';
 import type { HermesAgentConfig } from '../src/hermes/index.js';
 import type { OpenClawAgentConfig } from '../src/openclaw/index.js';
+import type { PiAgentConfig } from '../src/pi/index.js';
 
 describe('injectMemory', () => {
   it('inference splices memory into config.config.systemPrompt', () => {
@@ -125,6 +127,17 @@ describe('injectMemory', () => {
     expect(injectMemory.hermes(hermes, 'mem').prompt).toContain('mem');
     expect(injectMemory.openClaw(openClaw, 'mem').prompt).toContain('mem');
   });
+
+  it('codexCli and pi prepend memory to their prompts', () => {
+    const codexCli: CodexCliAgentConfig = { cwd: '/tmp', prompt: 'do X' };
+    const pi: PiAgentConfig = { prompt: 'do Y' };
+    expect(injectMemory.codexCli(codexCli, 'mem').prompt).toBe(
+      'Context from prior interactions:\nmem\n\nCurrent request: do X',
+    );
+    expect(injectMemory.pi(pi, 'mem').prompt).toBe(
+      'Context from prior interactions:\nmem\n\nCurrent request: do Y',
+    );
+  });
 });
 
 describe('injectResume', () => {
@@ -183,5 +196,18 @@ describe('injectResume', () => {
     const h: HermesAgentConfig = { cwd: '/tmp', prompt: 'hi' };
     const token: ResumeToken = { kind: 'response-id', id: 'r', provider: 'openai' };
     expect(injectResume.hermes(h, token).resumeSessionId).toBeUndefined();
+  });
+
+  it('codexCli applies opaque thread ids', () => {
+    const cfg: CodexCliAgentConfig = { cwd: '/tmp', prompt: 'hi' };
+    const token: ResumeToken = { kind: 'opaque', data: 'thread-1' };
+    expect(injectResume.codexCli(cfg, token).resumeThreadId).toBe('thread-1');
+  });
+
+  it('pi applies session-file tokens and ignores opaque ids', () => {
+    const cfg: PiAgentConfig = { prompt: 'hi' };
+    const fileToken: ResumeToken = { kind: 'session-file', path: '/tmp/pi.jsonl' };
+    expect(injectResume.pi(cfg, fileToken).resumeSessionFile).toBe('/tmp/pi.jsonl');
+    expect(injectResume.pi(cfg, { kind: 'opaque', data: 'not-a-path' })).toBe(cfg);
   });
 });

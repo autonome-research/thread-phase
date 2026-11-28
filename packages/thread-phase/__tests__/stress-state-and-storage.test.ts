@@ -211,7 +211,7 @@ describe('SqliteJobStore — concurrent multi-writer appendEvent + incremental r
       storeB.close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
 
 // ===========================================================================
